@@ -58,7 +58,7 @@ func (c *ATA_PASSTHROUGH12) GetMultipleCount() uint8 {
 }
 
 func (c *ATA_PASSTHROUGH12) SetMultipleCount(v uint8) {
-	c.B02 = (c.B01 & 0x1F) | (v & 0x07)
+	c.B01 = (c.B01 & 0x1F) | ((v & 0x07) << 5)
 }
 
 func (c *ATA_PASSTHROUGH12) GetTLength() uint8 {
@@ -132,15 +132,16 @@ type ATA_PASSTHROUGH16 struct {
 	Control         uint8
 }
 
+// EXTEND is bit 0 of byte 1 (SAT-4 ATA PASS-THROUGH(16)).
 func (c *ATA_PASSTHROUGH16) IsExtend() bool {
-	return c.B02&0x01 != 0
+	return c.B01&0x01 != 0
 }
 
 func (c *ATA_PASSTHROUGH16) SetExtend(v bool) {
 	if v {
-		c.B02 |= 0x01
+		c.B01 |= 0x01
 	} else {
-		c.B02 &= ^byte(0x01)
+		c.B01 &= ^byte(0x01)
 	}
 }
 
@@ -157,7 +158,7 @@ func (c *ATA_PASSTHROUGH16) GetMultipleCount() uint8 {
 }
 
 func (c *ATA_PASSTHROUGH16) SetMultipleCount(v uint8) {
-	c.B02 = (c.B01 & 0x1F) | (v & 0x07)
+	c.B01 = (c.B01 & 0x1F) | ((v & 0x07) << 5)
 }
 
 func (c *ATA_PASSTHROUGH16) GetTLength() uint8 {

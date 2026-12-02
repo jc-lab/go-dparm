@@ -50,7 +50,7 @@ func (d *AtaDriver) openImpl(handle windows.Handle) (*AtaDriverHandle, error) {
 	tf := &ata.Tf{
 		Command: ATA_IDENTIFY_DEVICE,
 	}
-	//tf.Lob.Nsect = 1
+	tf.Lob.Nsect = 1
 
 	dataBuffer := internal.NewAlignedBuffer(512, 512)
 	if err := d.doTaskFileCmd(handle, false, false, tf, dataBuffer.GetBuffer(), 10); err != nil {
@@ -70,8 +70,10 @@ func (d *AtaDriver) openImpl(handle windows.Handle) (*AtaDriverHandle, error) {
 
 func (d *AtaDriver) doTaskFileCmd(handle windows.Handle, rw bool, dma bool, tf *ata.Tf, data []byte, timeoutSecs int) error {
 	var rootError error = nil
+	hasData := len(data) > 0
 
-	if rw && data != nil {
+	// Clear the receive buffer only; the buffer of a write is the payload.
+	if !rw && hasData {
 		for i := range data {
 			data[i] = 0
 		}
@@ -82,7 +84,13 @@ func (d *AtaDriver) doTaskFileCmd(handle windows.Handle, rw bool, dma bool, tf *
 	for retry := 0; retry < 2; retry++ {
 		ataParams.Length = uint16(unsafe.Sizeof(ataParams))
 		ataParams.TimeOutValue = uint32(timeoutSecs)
-		ataParams.AtaFlags = internal.Ternary(rw, ATA_FLAGS_DATA_OUT, ATA_FLAGS_DATA_IN)
+		ataParams.AtaFlags = 0
+		if hasData {
+			ataParams.AtaFlags = internal.Ternary(rw, ATA_FLAGS_DATA_OUT, ATA_FLAGS_DATA_IN)
+			if dma {
+				ataParams.AtaFlags |= ATA_FLAGS_USE_DMA
+			}
+		}
 
 		if tf.IsLba48 != 0 {
 			ataParams.AtaFlags |= ATA_FLAGS_48BIT_COMMAND
@@ -110,14 +118,17 @@ func (d *AtaDriver) doTaskFileCmd(handle windows.Handle, rw bool, dma bool, tf *
 		var bytesReturned uint32
 		if retry == 0 {
 			var alignedBuffer *internal.AlignedBuffer = nil
-			ataParams.DataBuffer = uintptr(unsafe.Pointer(&data[0]))
-			if !internal.IsAlignedPointer(512, ataParams.DataBuffer) {
-				alignedBuffer = internal.NewAlignedBuffer(512, len(data))
-				if rw {
-					alignedBuffer.ResetWrite()
-					alignedBuffer.Write(data)
+			ataParams.DataBuffer = 0
+			if hasData {
+				ataParams.DataBuffer = uintptr(unsafe.Pointer(&data[0]))
+				if !internal.IsAlignedPointer(512, ataParams.DataBuffer) {
+					alignedBuffer = internal.NewAlignedBuffer(512, len(data))
+					if rw {
+						alignedBuffer.ResetWrite()
+						alignedBuffer.Write(data)
+					}
+					ataParams.DataBuffer = uintptr(unsafe.Pointer(alignedBuffer.GetPointer()))
 				}
-				ataParams.DataBuffer = uintptr(unsafe.Pointer(alignedBuffer.GetPointer()))
 			}
 
 			if err := windows.DeviceIoControl(

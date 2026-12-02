@@ -43,10 +43,11 @@ func (d *ScsiDriver) openImpl(handle windows.Handle) (*ScsiDriverHandle, error) 
 	tf := &ata.Tf{
 		Command: ATA_IDENTIFY_DEVICE,
 	}
-	//tf.Lob.Nsect = 1
+	// One 512 byte block: the CDB takes the transfer length from COUNT.
+	tf.Lob.Nsect = 1
 
 	dataBuffer := internal.NewAlignedBuffer(512, 512)
-	if err := d.doTaskFileCmd(handle, false, false, tf, dataBuffer.GetBuffer(), 3); err != nil {
+	if err := d.doTaskFileCmd(handle, false, false, tf, dataBuffer.GetBuffer(), 10); err != nil {
 		return nil, err
 	}
 
@@ -62,10 +63,11 @@ func (d *ScsiDriver) openImpl(handle windows.Handle) (*ScsiDriverHandle, error) 
 }
 
 func (d *ScsiDriver) doTaskFileCmd(handle windows.Handle, rw bool, dma bool, tf *ata.Tf, data []byte, timeoutSecs int) error {
-	strucOpts := internal.GetStrucOptions()
 	var rootError error = nil
+	hasData := len(data) > 0
 
-	if rw && data != nil {
+	// Clear the receive buffer only; the buffer of a write is the payload.
+	if !rw && hasData {
 		for i := range data {
 			data[i] = 0
 		}
@@ -76,80 +78,37 @@ func (d *ScsiDriver) doTaskFileCmd(handle windows.Handle, rw bool, dma bool, tf 
 	for retry := 0; retry < 2; retry++ {
 		scsiParams.Length = uint16(unsafe.Sizeof(SCSI_PASS_THROUGH_DIRECT{}))
 		scsiParams.TimeOutValue = uint32(timeoutSecs)
-		scsiParams.DataIn = internal.Ternary(rw, SCSI_IOCTL_DATA_OUT, SCSI_IOCTL_DATA_IN)
+		if hasData {
+			scsiParams.DataIn = internal.Ternary(rw, SCSI_IOCTL_DATA_OUT, SCSI_IOCTL_DATA_IN)
+		} else {
+			scsiParams.DataIn = SCSI_IOCTL_DATA_UNSPECIFIED
+		}
 		scsiParams.SenseInfoLength = byte(unsafe.Sizeof(scsiParams.SenseData))
 		scsiParams.SenseInfoOffset = uint32(unsafe.Offsetof(scsiParams.SenseData))
 
-		if tf.IsLba48 != 0 {
-			cdb := &ATA_PASSTHROUGH16{
-				OperationCode:   SCSIOP_ATA_PASSTHROUGH16,
-				Features7_0:     tf.Lob.Feat,
-				Features15_8:    tf.Hob.Feat,
-				SectorCount7_0:  tf.Lob.Nsect,
-				SectorCount15_8: tf.Hob.Nsect,
-				LbaLow7_0:       tf.Lob.Lbal,
-				LbaLow15_8:      tf.Hob.Lbal,
-				LbaMid7_0:       tf.Lob.Lbam,
-				LbaMid15_8:      tf.Hob.Lbam,
-				LbaHigh7_0:      tf.Lob.Lbah,
-				LbaHigh15_8:     tf.Hob.Lbah,
-				Device:          tf.Dev,
-				Command:         uint8(tf.Command),
-				Control:         0, // always zero
-			}
-			n, err := struc.Sizeof(cdb)
-			if err != nil {
-				return err
-			}
-			scsiParams.CdbLength = byte(n)
-
-			writer := internal.NewWrappedBuffer(scsiParams.Cdb[:])
-			err = struc.PackWithOptions(writer, cdb, strucOpts)
-			if err != nil {
-				return err
-			}
-		} else {
-			cdb := &ATA_PASSTHROUGH12{
-				OperationCode: SCSIOP_ATA_PASSTHROUGH12,
-				Features:      tf.Lob.Feat,
-				SectorCount:   tf.Lob.Nsect,
-				LbaLow:        tf.Lob.Lbal,
-				LbaMid:        tf.Lob.Lbam,
-				LbaHigh:       tf.Lob.Lbah,
-				Device:        tf.Dev,
-				Command:       uint8(tf.Command),
-				Control:       0, // always zero
-			}
-			//cdb.SetProtocol(PIO_DATA_IN)
-			////cdb.SetTDir(true)
-			//cdb.SetByteBlock(true)
-			//cdb.SetTLength(2)
-			n, err := struc.Sizeof(cdb)
-			if err != nil {
-				return err
-			}
-			scsiParams.CdbLength = byte(n)
-
-			writer := internal.NewWrappedBuffer(scsiParams.Cdb[:])
-			err = struc.PackWithOptions(writer, cdb, strucOpts)
-			if err != nil {
-				return err
-			}
+		cdb, err := buildAtaPassThroughCdb(tf, rw, dma, hasData)
+		if err != nil {
+			return err
 		}
+		scsiParams.CdbLength = byte(len(cdb))
+		copy(scsiParams.Cdb[:], cdb)
 
 		scsiParams.DataTransferLength = uint32(len(data))
 
 		var bytesReturned uint32
 		if retry == 0 {
 			var alignedBuffer *internal.AlignedBuffer = nil
-			scsiParams.DataBuffer = uintptr(unsafe.Pointer(&data[0]))
-			if !internal.IsAlignedPointer(512, scsiParams.DataBuffer) {
-				alignedBuffer = internal.NewAlignedBuffer(512, len(data))
-				if rw {
-					alignedBuffer.ResetWrite()
-					alignedBuffer.Write(data)
+			scsiParams.DataBuffer = 0
+			if hasData {
+				scsiParams.DataBuffer = uintptr(unsafe.Pointer(&data[0]))
+				if !internal.IsAlignedPointer(512, scsiParams.DataBuffer) {
+					alignedBuffer = internal.NewAlignedBuffer(512, len(data))
+					if rw {
+						alignedBuffer.ResetWrite()
+						alignedBuffer.Write(data)
+					}
+					scsiParams.DataBuffer = uintptr(unsafe.Pointer(alignedBuffer.GetPointer()))
 				}
-				scsiParams.DataBuffer = uintptr(unsafe.Pointer(alignedBuffer.GetPointer()))
 			}
 
 			if err := windows.DeviceIoControl(
@@ -248,7 +207,8 @@ func (s *ScsiDriverHandle) SecurityCommand(rw bool, dma bool, protocol uint8, co
 func scsiSecurityCommand(handle windows.Handle, rw bool, dma bool, protocol uint8, comId uint16, data []byte, timeoutSecs int) error {
 	var rootError error = nil
 
-	if rw && data != nil {
+	// Clear the receive buffer only; the buffer of SECURITY PROTOCOL OUT is the payload.
+	if !rw && data != nil {
 		for i := range data {
 			data[i] = 0
 		}

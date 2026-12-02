@@ -20,7 +20,7 @@ func scsiMiniportDoNvmeAdminPassthru(handle windows.Handle, cmd *nvme.NvmeAdminC
 	nptwb.SrbIoCtrl.Length = uint32(unsafe.Sizeof(nptwb) - unsafe.Sizeof(nptwb.SrbIoCtrl))
 	nptwb.DataBufferLen = uint32(unsafe.Sizeof(nptwb.DataBuffer))
 	nptwb.ReturnBufferLen = uint32(unsafe.Sizeof(nptwb))
-	nptwb.Direction = NVME_FROM_DEV_TO_HOST
+	nptwb.Direction = nvmeOpcodeDirection(cmd.Opcode)
 
 	if cmd.DataLen > nptwb.DataBufferLen {
 		return errors.New("too long data")
@@ -55,7 +55,9 @@ func scsiMiniportDoNvmeAdminPassthru(handle windows.Handle, cmd *nvme.NvmeAdminC
 		return err
 	}
 
-	copy(dataRef, nptwb.DataBuffer[:cmd.DataLen])
+	if nptwb.Direction == NVME_FROM_DEV_TO_HOST || nptwb.Direction == NVME_BI_DIRECTION {
+		copy(dataRef, nptwb.DataBuffer[:cmd.DataLen])
+	}
 
 	return nil
 }

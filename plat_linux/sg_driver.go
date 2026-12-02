@@ -5,6 +5,7 @@ package plat_linux
 
 import (
 	"fmt"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -65,7 +66,7 @@ func (d *SgDriver) openImpl(fd int) (*SgDriverHandle, error) {
 
 	dataBuffer := internal.NewAlignedBuffer(512, 512)
 
-	if err := d.doTaskFileCmd(fd, false, false, tf, dataBuffer.GetBuffer(), 3); err != nil {
+	if err := d.doTaskFileCmd(fd, false, false, tf, dataBuffer.GetBuffer(), 10); err != nil {
 		return nil, err
 	}
 
@@ -80,165 +81,60 @@ func (d *SgDriver) openImpl(fd int) (*SgDriverHandle, error) {
 }
 
 func (d *SgDriver) doTaskFileCmd(fd int, rw bool, dma bool, tf *ata.Tf, data []byte, timeoutSecs int) error {
-	strucOpts := internal.GetStrucOptions()
-	var rootError error
+	hasData := len(data) > 0
 
-	if rw && data != nil {
+	// Clear the receive buffer only; the buffer of a write is the payload.
+	if !rw && hasData {
 		for i := range data {
 			data[i] = 0
 		}
 	}
 
-	sgParams := SG_IO_HDR_WITH_SENSE_BUF{}
-	dataBuffer := make([]byte, 512)
-
-	for retry := 0; retry < 2; retry++ {
-		sgParams.InterfaceID = 'S'
-		sgParams.Timeout = uint32(timeoutSecs)
-		sgParams.DxferDirection = int32(internal.Ternary(data != nil, internal.Ternary(rw, SG_DXFER_TO_DEV, SG_DXFER_FROM_DEV), SG_DXFER_NONE))
-		sgParams.Dxferp = uintptr(unsafe.Pointer(&dataBuffer))
-		sgParams.MxSbLen = uint8(unsafe.Sizeof(sgParams.SenseData))
-		sgParams.Sbp = &sgParams.SenseData[0]
-		sgParams.PackID = int32(tfToLba(tf))
-
-		if tf.IsLba48 != 0 {
-			cdb := &ATA_PASSTHROUGH16{
-				OperationCode:   SCSIOP_ATA_PASSTHROUGH16,
-				Features7_0:     tf.Lob.Feat,
-				Features15_8:    tf.Hob.Feat,
-				SectorCount7_0:  tf.Lob.Nsect,
-				SectorCount15_8: tf.Hob.Nsect,
-				LbaLow7_0:       tf.Lob.Lbal,
-				LbaLow15_8:      tf.Hob.Lbal,
-				LbaMid7_0:       tf.Lob.Lbam,
-				LbaMid15_8:      tf.Hob.Lbam,
-				LbaHigh7_0:      tf.Lob.Lbah,
-				LbaHigh15_8:     tf.Hob.Lbah,
-				Device:          tf.Dev,
-				Command:         uint8(tf.Command),
-				Control:         0, // always zero
-			}
-			cdb.B01 |= SG_ATA_LBA48
-			if dma {
-				cdb.SetProtocol(uint8(internal.Ternary(data != nil, SG_ATA_PROTO_DMA, SG_ATA_PROTO_NON_DATA)))
-			} else {
-				cdb.SetProtocol(uint8(internal.Ternary(data != nil, (internal.Ternary(rw, SG_ATA_PROTO_PIO_OUT, SG_ATA_PROTO_PIO_IN)), SG_ATA_PROTO_NON_DATA)))
-			}
-
-			if data != nil {
-				cdb.SetTLength(SG_CDB2_TLEN_NSECT)
-				cdb.SetByteBlock(true)
-				cdb.SetTDir(!rw)
-			} else {
-				cdb.SetCkCond(true)
-			}
-
-			n, err := struc.Sizeof(cdb)
-			if err != nil {
-				return err
-			}
-			sgParams.CmdLen = byte(n)
-
-			cmdBuffer := make([]byte, sgParams.CmdLen)
-			sgParams.Cmdp = &cmdBuffer[0]
-
-			writer := internal.NewWrappedBuffer(cmdBuffer[:])
-			err = struc.PackWithOptions(writer, cdb, strucOpts)
-			if err != nil {
-				return err
-			}
-		} else {
-			cdb := &ATA_PASSTHROUGH12{
-				OperationCode: SCSIOP_ATA_PASSTHROUGH12,
-				Features:      tf.Lob.Feat,
-				SectorCount:   tf.Lob.Nsect,
-				LbaLow:        tf.Lob.Lbal,
-				LbaMid:        tf.Lob.Lbam,
-				LbaHigh:       tf.Lob.Lbah,
-				Device:        tf.Dev,
-				Command:       uint8(tf.Command),
-				Control:       0, // always zero
-			}
-
-			if dma {
-				cdb.SetProtocol(uint8(internal.Ternary(data != nil, SG_ATA_PROTO_DMA, SG_ATA_PROTO_NON_DATA)))
-			} else {
-				cdb.SetProtocol(uint8(internal.Ternary(data != nil, (internal.Ternary(rw, SG_ATA_PROTO_PIO_OUT, SG_ATA_PROTO_PIO_IN)), SG_ATA_PROTO_NON_DATA)))
-			}
-
-			if data != nil {
-				cdb.SetTLength(SG_CDB2_TLEN_NSECT)
-				cdb.SetByteBlock(true)
-				cdb.SetTDir(!rw)
-			} else {
-				cdb.SetCkCond(true)
-			}
-
-			n, err := struc.Sizeof(cdb)
-			if err != nil {
-				return err
-			}
-			sgParams.CmdLen = byte(n)
-
-			cmdBuffer := make([]byte, sgParams.CmdLen)
-			sgParams.Cmdp = &cmdBuffer[0]
-
-			writer := internal.NewWrappedBuffer(cmdBuffer[:])
-			err = struc.PackWithOptions(writer, cdb, strucOpts)
-			if err != nil {
-				return err
-			}
-		}
-
-		sgParams.DxferLen = 0
-		if data != nil {
-			sgParams.DxferLen = uint32(len(data))
-		}
-
-		if retry == 0 {
-			var alignedBuffer *internal.AlignedBuffer = nil
-			if data != nil {
-				sgParams.Dxferp = uintptr(unsafe.Pointer(&data[0]))
-				if !internal.IsAlignedPointer(512, sgParams.Dxferp) {
-					alignedBuffer = internal.NewAlignedBuffer(512, len(data))
-					if rw {
-						alignedBuffer.ResetWrite()
-						alignedBuffer.Write(data)
-					}
-					sgParams.Dxferp = uintptr(unsafe.Pointer(alignedBuffer.GetPointer()))
-				}
-			}
-
-			if err := ioctl(fd, SG_IO, uintptr(unsafe.Pointer(&sgParams))); err != nil {
-				rootError = err
-			} else {
-				if !rw && alignedBuffer != nil {
-					alignedBuffer.ResetRead()
-					alignedBuffer.Read(data)
-				}
-				break
-			}
-		} else {
-			n := int(unsafe.Sizeof(sgParams))
-			sgParams.Dxferp = uintptr(n)
-
-			buffer := make([]byte, n+len(data))
-			copyFromPointer(buffer, unsafe.Pointer(&sgParams), int(unsafe.Sizeof(sgParams)))
-			if data != nil {
-				copy(buffer[n:], data)
-			}
-
-			if err := ioctl(fd, SG_IO, uintptr(unsafe.Pointer(&sgParams))); err != nil {
-				rootError = err
-			} else {
-				rootError = nil
-				copyToPointer(unsafe.Pointer(&sgParams), buffer[:], int(unsafe.Sizeof(sgParams)))
-				if !rw && data != nil {
-					copy(data, buffer[n:])
-				}
-			}
-		}
+	cmdBuffer, err := buildAtaPassThroughCdb(tf, rw, dma, hasData)
+	if err != nil {
+		return err
 	}
+
+	sgParams := SG_IO_HDR_WITH_SENSE_BUF{}
+	sgParams.InterfaceID = 'S'
+	// sg_io_hdr.timeout is in milliseconds. Passing seconds here gave a 3 ms
+	// timeout, and a timed out ATA command makes libata error handling reset the link.
+	sgParams.Timeout = uint32(timeoutSecs) * 1000
+	sgParams.MxSbLen = uint8(unsafe.Sizeof(sgParams.SenseData))
+	sgParams.Sbp = &sgParams.SenseData[0]
+	sgParams.PackID = int32(tfToLba(tf))
+	sgParams.CmdLen = byte(len(cmdBuffer))
+	sgParams.Cmdp = &cmdBuffer[0]
+
+	var alignedBuffer *internal.AlignedBuffer = nil
+	if hasData {
+		sgParams.DxferDirection = int32(internal.Ternary(rw, SG_DXFER_TO_DEV, SG_DXFER_FROM_DEV))
+		sgParams.DxferLen = uint32(len(data))
+		sgParams.Dxferp = uintptr(unsafe.Pointer(&data[0]))
+		if !internal.IsAlignedPointer(512, sgParams.Dxferp) {
+			alignedBuffer = internal.NewAlignedBuffer(512, len(data))
+			if rw {
+				alignedBuffer.ResetWrite()
+				alignedBuffer.Write(data)
+			}
+			sgParams.Dxferp = uintptr(unsafe.Pointer(alignedBuffer.GetPointer()))
+		}
+	} else {
+		sgParams.DxferDirection = SG_DXFER_NONE
+	}
+
+	// SG_IO takes a user pointer, so there is no buffered fallback like the
+	// Windows IOCTL_*_PASS_THROUGH one; a second attempt would only repeat this call.
+	rootError := ioctl(fd, SG_IO, uintptr(unsafe.Pointer(&sgParams)))
+	if rootError == nil {
+		rootError = sgTransportError(&sgParams.SG_IO_HDR)
+	}
+	if rootError == nil && !rw && alignedBuffer != nil {
+		alignedBuffer.ResetRead()
+		alignedBuffer.Read(data)
+	}
+	runtime.KeepAlive(cmdBuffer)
+	runtime.KeepAlive(data)
 
 	var senseInfo scsi.SENSE_DATA
 	copyToPointer(unsafe.Pointer(&senseInfo), sgParams.SenseData[:], int(unsafe.Sizeof(senseInfo)))
@@ -311,88 +207,67 @@ func (s *SgDriverHandle) SecurityCommand(rw bool, dma bool, protocol uint8, comI
 }
 
 func scsiSecurityCommand(fd int, rw bool, dma bool, protocol uint8, comId uint16, data []byte, timeoutSecs int) error {
-	var rootError error
+	if len(data) == 0 {
+		return fmt.Errorf("security command requires a data buffer")
+	}
 
-	if !rw && data != nil {
+	if !rw {
 		for i := range data {
 			data[i] = 0
 		}
 	}
 
-	sgParams := SG_IO_HDR_WITH_SENSE_BUF{}
-
-	for retry := 0; retry < 2; retry++ {
-		sgParams.InterfaceID = 'S'
-		sgParams.Timeout = uint32(timeoutSecs) * 1000
-		sgParams.DxferDirection = int32(internal.Ternary(rw, SG_DXFER_TO_DEV, SG_DXFER_FROM_DEV))
-		sgParams.SbLenWr = byte(unsafe.Sizeof(sgParams.SenseData))
-		sgParams.Sbp = &sgParams.SenseData[0]
-
-		cdb := &SCSI_SECURITY_PROTOCOL{}
-		if rw {
-			cdb.OperationCode = SCSIOP_SECURITY_PROTOCOL_OUT
-		} else {
-			cdb.OperationCode = SCSIOP_SECURITY_PROTOCOL_IN
-		}
-		cdb.Protocol = protocol
-		cdb.ProtocolSp = comId
-		cdb.Length = uint32(len(data))
-
-		sizeOfCdb, err := struc.Sizeof(cdb)
-		if err != nil {
-			return err
-		}
-
-		sgParams.CmdLen = byte(sizeOfCdb)
-		sgParams.DxferLen = uint32(len(data))
-
-		cmdBuffer := make([]byte, sgParams.CmdLen)
-		sgParams.Cmdp = &cmdBuffer[0]
-
-		if err := struc.Pack(internal.NewWrappedBuffer(cmdBuffer), cdb); err != nil {
-			return err
-		}
-
-		if retry == 0 {
-			var alignedBuffer *internal.AlignedBuffer = nil
-			sgParams.Dxferp = uintptr(unsafe.Pointer(&data[0]))
-			if !internal.IsAlignedPointer(512, sgParams.Dxferp) {
-				alignedBuffer = internal.NewAlignedBuffer(512, len(data))
-				if rw {
-					alignedBuffer.ResetWrite()
-					alignedBuffer.Write(data)
-				}
-				sgParams.Dxferp = uintptr(unsafe.Pointer(alignedBuffer.GetPointer()))
-			}
-
-			if err := ioctl(fd, SG_IO, uintptr(unsafe.Pointer(&sgParams))); err != nil {
-				rootError = err
-			} else {
-				if !rw && alignedBuffer != nil {
-					alignedBuffer.ResetRead()
-					alignedBuffer.Read(data)
-				}
-				break
-			}
-		} else {
-			n := int(unsafe.Sizeof(sgParams))
-			sgParams.Dxferp = uintptr(n)
-
-			buffer := make([]byte, n+len(data))
-			copyFromPointer(buffer, unsafe.Pointer(&sgParams), int(unsafe.Sizeof(sgParams)))
-			copy(buffer[n:], data)
-
-			if err := ioctl(fd, SG_IO, uintptr(unsafe.Pointer(&sgParams))); err != nil {
-				rootError = err
-			} else {
-				rootError = nil
-				copyToPointer(unsafe.Pointer(&sgParams), buffer[:], int(unsafe.Sizeof(sgParams)))
-				if !rw {
-					copy(data, buffer[n:])
-				}
-			}
-		}
+	cdb := &SCSI_SECURITY_PROTOCOL{}
+	if rw {
+		cdb.OperationCode = SCSIOP_SECURITY_PROTOCOL_OUT
+	} else {
+		cdb.OperationCode = SCSIOP_SECURITY_PROTOCOL_IN
 	}
+	cdb.Protocol = protocol
+	cdb.ProtocolSp = comId
+	cdb.Length = uint32(len(data))
+
+	sizeOfCdb, err := struc.Sizeof(cdb)
+	if err != nil {
+		return err
+	}
+	cmdBuffer := make([]byte, sizeOfCdb)
+	if err := struc.Pack(internal.NewWrappedBuffer(cmdBuffer), cdb); err != nil {
+		return err
+	}
+
+	sgParams := SG_IO_HDR_WITH_SENSE_BUF{}
+	sgParams.InterfaceID = 'S'
+	sgParams.Timeout = uint32(timeoutSecs) * 1000
+	sgParams.DxferDirection = int32(internal.Ternary(rw, SG_DXFER_TO_DEV, SG_DXFER_FROM_DEV))
+	// mx_sb_len is the input; sb_len_wr is written by the kernel.
+	sgParams.MxSbLen = uint8(unsafe.Sizeof(sgParams.SenseData))
+	sgParams.Sbp = &sgParams.SenseData[0]
+	sgParams.CmdLen = byte(sizeOfCdb)
+	sgParams.Cmdp = &cmdBuffer[0]
+	sgParams.DxferLen = uint32(len(data))
+
+	var alignedBuffer *internal.AlignedBuffer = nil
+	sgParams.Dxferp = uintptr(unsafe.Pointer(&data[0]))
+	if !internal.IsAlignedPointer(512, sgParams.Dxferp) {
+		alignedBuffer = internal.NewAlignedBuffer(512, len(data))
+		if rw {
+			alignedBuffer.ResetWrite()
+			alignedBuffer.Write(data)
+		}
+		sgParams.Dxferp = uintptr(unsafe.Pointer(alignedBuffer.GetPointer()))
+	}
+
+	rootError := ioctl(fd, SG_IO, uintptr(unsafe.Pointer(&sgParams)))
+	if rootError == nil {
+		rootError = sgTransportError(&sgParams.SG_IO_HDR)
+	}
+	if rootError == nil && !rw && alignedBuffer != nil {
+		alignedBuffer.ResetRead()
+		alignedBuffer.Read(data)
+	}
+	runtime.KeepAlive(cmdBuffer)
+	runtime.KeepAlive(data)
 
 	var senseInfo scsi.SENSE_DATA
 	copyToPointer(unsafe.Pointer(&senseInfo), sgParams.SenseData[:], int(unsafe.Sizeof(senseInfo)))
