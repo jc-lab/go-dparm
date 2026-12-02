@@ -116,6 +116,13 @@ func (d *NvmeWinDriver) openImpl(handle windows.Handle) (*NvmeWinDriverHandle, e
 		_ = windows.CloseHandle(scsiHandle)
 		return nil, errors.New(fmt.Sprintf("invalid identity size: %d", len(identity)))
 	}
+	if isAllZero(identity) {
+		// The miniport accepted the request but returned nothing, so it is not
+		// an NvmeMini (OFA) miniport. Without this check any disk on such a
+		// port would be reported as NVMe.
+		_ = windows.CloseHandle(scsiHandle)
+		return nil, errors.New("empty identify controller data")
+	}
 
 	driverHandle := &NvmeWinDriverHandle{
 		handle:     handle,

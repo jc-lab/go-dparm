@@ -5,7 +5,10 @@ const (
 	NVME_PASS_THROUGH_SRB_IO_CODE      = 0xe0002000
 	NVME_SIG_STR                       = "NvmeMini"
 	NVME_SIG_STR_LEN                   = 8
+	NVME_NO_DATA_TX                    = 0
+	NVME_FROM_HOST_TO_DEV              = 1
 	NVME_FROM_DEV_TO_HOST              = 2
+	NVME_BI_DIRECTION                  = 3
 	NVME_IOCTL_VENDOR_SPECIFIC_DW_SIZE = 6
 	NVME_IOCTL_CMD_DW_SIZE             = 16
 	NVME_IOCTL_COMPLETE_DW_SIZE        = 4
@@ -142,4 +145,21 @@ type NVMe_COMMAND struct {
 
 	/* [Command Dword 15] This field is command specific Dword 15. */
 	CDW15 uint32
+}
+
+// nvmeOpcodeDirection returns the transfer direction encoded in bits 1:0 of an
+// NVMe opcode (00b none, 01b host to controller, 10b controller to host,
+// 11b bidirectional). It is used instead of a fixed direction so that commands
+// such as SECURITY SEND (0x81) are not sent as reads.
+func nvmeOpcodeDirection(opcode uint8) uint32 {
+	switch opcode & 0x03 {
+	case 0x01:
+		return NVME_FROM_HOST_TO_DEV
+	case 0x02:
+		return NVME_FROM_DEV_TO_HOST
+	case 0x03:
+		return NVME_BI_DIRECTION
+	default:
+		return NVME_NO_DATA_TX
+	}
 }
