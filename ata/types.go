@@ -147,6 +147,12 @@ type IdentityTrustedComputing struct {
 	A uint16 `struc:"uint16"`
 }
 
+// IsSupported reports IDENTIFY DEVICE word 48 bit 0 (Trusted Computing
+// feature set supported). The word is valid only when bit 15 is 0 and bit 14 is 1.
+func (t IdentityTrustedComputing) IsSupported() bool {
+	return t.A&0xC000 == 0x4000 && t.A&0x0001 != 0
+}
+
 type IdentityCapabilities struct {
 	A uint16 `struc:"uint16"`
 	B uint16 `struc:"uint16"`

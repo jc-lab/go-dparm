@@ -22,6 +22,7 @@ type DriveHandleImpl struct {
 
 var (
 	ErrNotSupportThisDriver = errors.New("not supported in this driver")
+	ErrNotSupportThisDevice = errors.New("not supported by this device")
 )
 
 func (p *DriveHandleImpl) Init() error {
@@ -173,6 +174,15 @@ func (p *DriveHandleImpl) SecurityCommand(rw bool, dma bool, protocol uint8, com
 }
 
 func (p *DriveHandleImpl) TcgDiscovery0() error {
+	// Do not send TRUSTED RECEIVE / SECURITY PROTOCOL IN to a drive that does
+	// not report support for it. A SATA SSD (BARUN BMCXDGBNQSLSS 128GB, word 48 =
+	// 0x4000) stopped answering after this command, which stalled all disk I/O
+	// on the system drive and froze the PC.
+	if !p.securityProtocolSupported() {
+		p.Info.TcgSupport = 0
+		return ErrNotSupportThisDevice
+	}
+
 	alignedBuffer := internal.NewAlignedBuffer(tcg.IO_BUFFER_ALIGNMENT, tcg.MIN_BUFFER_LENGTH)
 
 	if err := p.SecurityCommand(false, false, 0x01, 0x0001, alignedBuffer.GetBuffer(), 3); err != nil {
@@ -241,4 +251,17 @@ func (p *DriveHandleImpl) TcgDiscovery0() error {
 
 func (p *DriveHandleImpl) GetTcgLevel0InfoAndSerial() (tcg.TcgLevel0Info, string) {
 	return p.Info.TcgLevel0Info, p.Info.Serial
+}
+
+// securityProtocolSupported reports whether the drive's identify data says it
+// accepts security protocol commands. Without identify data it returns true so
+// that drivers that do not provide one keep the previous behavior.
+func (p *DriveHandleImpl) securityProtocolSupported() bool {
+	if p.Info.AtaIdentity != nil {
+		return p.Info.AtaIdentity.TrustComputing.IsSupported()
+	}
+	if p.Info.NvmeIdentity != nil {
+		return p.Info.NvmeIdentity.SupportsSecuritySendReceive()
+	}
+	return true
 }

@@ -473,3 +473,9 @@ func (cmd *NvmeAdminCmd) GetDataAddr() uint64 {
 
 	return 0
 }
+
+// SupportsSecuritySendReceive reports OACS bit 0 (Security Send and Security
+// Receive commands supported).
+func (c *IdentifyController) SupportsSecuritySendReceive() bool {
+	return c.Oacs&0x0001 != 0
+}
